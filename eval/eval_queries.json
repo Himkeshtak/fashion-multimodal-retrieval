@@ -1,0 +1,32 @@
+[
+  {
+    "id": "attribute_specific",
+    "query": "A person in a bright yellow raincoat.",
+    "type": "Attribute Specific",
+    "relevant_image_ids": []
+  },
+  {
+    "id": "contextual_place",
+    "query": "Professional business attire inside a modern office.",
+    "type": "Contextual / Place",
+    "relevant_image_ids": []
+  },
+  {
+    "id": "complex_semantic",
+    "query": "Someone wearing a blue shirt sitting on a park bench.",
+    "type": "Complex Semantic",
+    "relevant_image_ids": []
+  },
+  {
+    "id": "style_inference",
+    "query": "Casual weekend outfit for a city walk.",
+    "type": "Style Inference",
+    "relevant_image_ids": []
+  },
+  {
+    "id": "compositional",
+    "query": "A red tie and a white shirt in a formal setting.",
+    "type": "Compositional",
+    "relevant_image_ids": []
+  }
+]

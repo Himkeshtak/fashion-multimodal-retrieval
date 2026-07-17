@@ -1,0 +1,9 @@
+torch>=2.2
+transformers>=4.41
+chromadb>=0.5
+anthropic>=0.34
+pillow>=10.0
+imagehash>=4.3
+numpy>=1.26
+tqdm>=4.66
+python-dotenv>=1.0

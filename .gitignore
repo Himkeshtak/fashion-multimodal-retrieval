@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# Dataset and generated index — large, regenerable, shouldn't live in git
+data/raw/*
+!data/raw/.gitkeep
+data/metadata/*
+!data/metadata/.gitkeep
+data/vector_store/
+val_dataset/
+*.zip
+.DS_Store
