@@ -24,8 +24,17 @@ import config
 class FashionClipEmbedder:
     def __init__(self, device: str | None = None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = CLIPModel.from_pretrained(config.FASHION_CLIP_MODEL).to(self.device).eval()
-        self.processor = CLIPProcessor.from_pretrained(config.FASHION_CLIP_MODEL)
+        self.model = CLIPModel.from_pretrained(
+            config.FASHION_CLIP_MODEL,
+            revision=config.FASHION_CLIP_REVISION,
+            cache_dir=config.MODEL_CACHE_DIR,
+        ).to(self.device).eval()
+        self.processor = CLIPProcessor.from_pretrained(
+            config.FASHION_CLIP_MODEL,
+            revision=config.FASHION_CLIP_REVISION,
+            cache_dir=config.MODEL_CACHE_DIR,
+            use_fast=False,
+        )
 
     @torch.no_grad()
     def encode_image(self, image: Image.Image) -> np.ndarray:
@@ -44,7 +53,13 @@ class FashionClipEmbedder:
 
     @torch.no_grad()
     def encode_text(self, text: str) -> np.ndarray:
-        inputs = self.processor(text=[text], return_tensors="pt", padding=True).to(self.device)
+        inputs = self.processor(
+            text=[text],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.model.config.text_config.max_position_embeddings,
+        ).to(self.device)
         features = self.model.get_text_features(**inputs)
         return torch.nn.functional.normalize(features, dim=-1).squeeze(0).cpu().numpy()
 
@@ -52,6 +67,12 @@ class FashionClipEmbedder:
     def encode_texts_batch(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.empty((0, self.model.config.projection_dim))
-        inputs = self.processor(text=texts, return_tensors="pt", padding=True).to(self.device)
+        inputs = self.processor(
+            text=texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.model.config.text_config.max_position_embeddings,
+        ).to(self.device)
         features = self.model.get_text_features(**inputs)
         return torch.nn.functional.normalize(features, dim=-1).cpu().numpy()

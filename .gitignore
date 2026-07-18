@@ -9,7 +9,8 @@ data/raw/*
 !data/raw/.gitkeep
 data/metadata/*
 !data/metadata/.gitkeep
-data/vector_store/
+data/vector_store*/
+data/model_cache/
 val_dataset/
 *.zip
 .DS_Store

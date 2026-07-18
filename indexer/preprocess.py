@@ -4,6 +4,7 @@ ever reach a model. Cheap operations run first so expensive model calls
 (detection, embedding) never waste time on corrupt or duplicate files.
 """
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Iterator
@@ -16,6 +17,12 @@ import config
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def stable_image_id(path: Path, images_dir: Path) -> str:
+    """Create a deterministic ID from the image's corpus-relative path."""
+    relative_path = path.resolve().relative_to(images_dir.resolve()).as_posix()
+    return hashlib.sha256(relative_path.encode("utf-8")).hexdigest()
 
 
 def iter_image_paths(root: Path) -> Iterator[Path]:

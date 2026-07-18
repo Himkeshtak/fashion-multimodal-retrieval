@@ -162,24 +162,25 @@ introduce, since there's only one place the model is ever loaded.
 |---|---|---|
 | `global_embeddings` | one vector per image | ANN-searched (Stage 1) |
 | `region_embeddings` | multiple vectors per image | fetched by `image_id` only (Stage 2) |
-| `scene_embeddings` | one vector per image | fetched by `image_id` only (Stage 2) |
+| `scene_embeddings` | one vanilla-CLIP vector per image | fetched by ID for Stage 2; ANN-searched only for the vanilla-CLIP evaluation baseline |
 
 **Why Chroma specifically:** the assignment explicitly instructs picking
 the easiest, most convenient vector DB rather than spending engineering
 effort reinventing one — the ML logic is what's being assessed, not
 database engineering.
 
-**Why region and scene embeddings are never ANN-searched directly, only
-looked up by ID:** this is the detail that makes the whole system scale.
-Stage 2 (rerank) only ever operates on the few hundred candidates Stage 1
-already found — it's a bounded lookup, not a search over the full corpus.
-See §5 for the scaling math this enables.
+**Why Stage 2 only looks regions/scenes up by ID:** this is the detail that
+makes the enhanced system scale. Stage 2 only operates on the few hundred
+candidates Stage 1 already found. The evaluation harness separately ANN-searches
+`scene_embeddings` to produce a fair vanilla-CLIP global baseline.
 
 ### 3.7 `indexer/build_index.py` — orchestration
 
-Wires the above into one CLI entrypoint, upserting into the vector store
-so re-running on the same images is safe (no duplicate entries), and
-writing a JSON audit log (`data/metadata/index_log.json`) for debugging.
+Wires the above into one CLI entrypoint. IDs are deterministic hashes of
+corpus-relative paths; global records are written last as completion markers;
+and partial/stale rows are cleared before replacement. This makes interrupted
+runs restartable without duplicates. The command also supports bounded CPU
+microbatches and writes a JSON audit log for debugging.
 
 ---
 
@@ -187,10 +188,11 @@ writing a JSON audit log (`data/metadata/index_log.json`) for debugging.
 
 ### 4.1 `retriever/phrase_parser.py` — decomposing the query
 
-**What:** sends the query to Claude with a fixed JSON schema, asking it to
-split the query into `garment_phrases` (e.g. `"red tie"`, `"white shirt"`)
-and `scene_phrases` (e.g. `"formal setting"`), keeping each phrase's own
-modifiers attached rather than letting them float free.
+**What:** sends the query through OpenRouter with a fixed JSON schema, asking it to
+split the query into `garment_phrases` (e.g. `"red tie"`, `"white shirt"`),
+`scene_phrases` for place/action/pose (e.g. `"formal setting"`, `"sitting"`),
+and `global_phrases` for whole-outfit style (e.g. `"casual weekend outfit"`).
+Each phrase keeps its own modifiers rather than letting them float free.
 
 **Why this step exists at all:** this is what keeps the query's
 compositional structure alive long enough to reach scoring. If the query
@@ -231,9 +233,10 @@ For each garment phrase, only regions whose detector label appears in the
 phrase are compared (a cheap symbolic pre-filter — this is what
 structurally prevents "red" from ever being able to match a "pants"
 region when the query said "red tie"). The best-matching region's
-similarity is kept. Scene phrases are scored against the stored scene
-embedding the same way. **All per-phrase best-matches are then summed**
-into one composite score per candidate.
+similarity is kept. Scene/action phrases are scored against the vanilla-CLIP
+whole-image embedding. Overall-style phrases bypass detector-label gating and
+are scored against the FashionCLIP whole-image embedding. **All per-phrase
+best-matches are then summed** into one composite score per candidate.
 
 **Why sum-of-max, and not averaging the phrase embeddings together
 first:** averaging would blend "red tie" and "white shirt" back into one
@@ -254,16 +257,16 @@ model dependencies and can be unit-tested in milliseconds. This split is
 what makes `tests/test_smoke.py` runnable without downloading any model
 weights.
 
-**Fallback behavior:** if a query has no parseable phrases, or a candidate
-has no matching regions at all, its score falls back to Stage 1's pooled
-similarity rather than being dropped to zero — a partial failure in
-compositional matching shouldn't make a plausibly-relevant image
-disappear outright.
+**Missing-phrase behavior:** if a garment phrase has no detector-matched
+region, the candidate receives an explicit penalty rather than comparing that
+phrase against an unrelated garment. A query with no parsed phrases falls back
+to Stage 1, and a small Stage-1 tie-break remains in normal reranking.
 
 ### 4.4 `retriever/vlm_verify.py` — optional Stage 3
 
-**What:** sends each of the top-k candidates, with the original query, to
-Claude with vision, asking a direct yes/no compositional check.
+**What:** sends each top-k candidate and the original query to an OpenRouter
+vision model. A strict JSON schema records both the boolean decision and a
+short reason, with every observable query constraint required for a match.
 
 **Why this is optional and bounded to top-k, never top-N or the full
 corpus:** it's the most accurate stage and also the most expensive — a
@@ -281,6 +284,10 @@ transient API failure shouldn't silently reduce recall.
 The `SearchEngine` class loads every model once and exposes a single
 `run_query` method — both the CLI and `eval/evaluate.py` call this same
 class, so the two entrypoints can never drift out of sync with each other.
+Normal CLI requests run only the target production path: FashionCLIP recall,
+compositional reranking, and optional VLM verification. The independent
+vanilla-CLIP comparison branch is enabled explicitly by the evaluation harness
+and never contributes to the production ranking.
 
 ---
 
@@ -293,8 +300,8 @@ class, so the two entrypoints can never drift out of sync with each other.
   — unaffected by growth from 1K to 1M images.
 - **Stage 2 (rerank):** cost depends only on the candidate count N (a
   fixed, small number — default 200), never on total corpus size. This is
-  the direct payoff of never ANN-searching the region/scene collections
-  (§3.6) — Stage 2's cost is flat as the dataset grows.
+  the direct payoff of never scanning region/scene collections during the
+  enhanced Stage 2 — its cost is flat as the dataset grows.
 - **Stage 3 (verify):** the only stage with real per-query cost growth
   risk, which is exactly why it's optional and explicitly bounded to
   top-k (§4.4).
@@ -318,6 +325,7 @@ fashion-multimodal-retrieval/
 │   └── build_index.py         # CLI entrypoint
 ├── retriever/
 │   ├── phrase_parser.py       # query -> garment/scene phrases
+│   ├── openrouter_client.py    # provider-specific chat/vision adapter
 │   ├── recall.py              # Stage 1: ANN recall
 │   ├── scoring_utils.py       # pure math — cosine, normalize, label matching
 │   ├── rerank.py              # Stage 2: sum-of-max late interaction
@@ -325,9 +333,12 @@ fashion-multimodal-retrieval/
 │   └── search.py              # CLI entrypoint + SearchEngine class
 ├── eval/
 │   ├── eval_queries.json      # the 5 assignment evaluation queries
-│   └── evaluate.py            # runs them, reports precision@k when labeled
+│   ├── evaluate.py            # three-system rankings, parses, timings, JSON output
+│   ├── evaluate_annotations.py # partial official-label diagnostics
+│   └── score_manual_judgments.py # strict pooled top-k metrics
 ├── scripts/
-│   └── download_dataset.sh    # matches the assignment's dataset link exactly
+│   ├── download_dataset.sh    # matches the assignment's dataset link exactly
+│   └── prepare_eval_subset.py # deterministic validated 1,000-image corpus
 ├── tests/
 │   └── test_smoke.py          # pure-logic tests, no model downloads required
 └── data/                      # gitignored — raw images, metadata, vector store
@@ -343,10 +354,15 @@ the vector store — this is the "logic separated from data" split.
 ```bash
 git clone <this-repo-url>
 cd fashion-multimodal-retrieval
-python -m venv venv && source venv/bin/activate
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env   # then fill in ANTHROPIC_API_KEY
+cp .env.example .env   # then fill in OPENROUTER_API_KEY
 ```
+
+`OPENROUTER_BASE_URL` defaults to `https://openrouter.ai/api/v1`; normally leave
+it unchanged, or override it in `.env` when using an OpenRouter-compatible proxy.
 
 **Download the dataset** (exact link from the assignment PDF):
 
@@ -354,10 +370,25 @@ cp .env.example .env   # then fill in ANTHROPIC_API_KEY
 bash scripts/download_dataset.sh
 ```
 
-**Build the index:**
+**Freeze the deterministic 1,000-image evaluation corpus:**
 
 ```bash
-python -m indexer.build_index --images data/raw/val_test2020
+python -m scripts.prepare_eval_subset \
+  --annotations data/raw/instances_attributes_val2020.json \
+  --source data/raw/val_test2020/test \
+  --output data/raw/eval_1000 \
+  --manifest data/metadata/eval_manifest_1000.json \
+  --count 1000
+```
+
+**Build the index (restart-safe):**
+
+```bash
+python -m indexer.build_index \
+  --images data/raw/eval_1000 \
+  --out data/metadata/eval_run \
+  --persist-dir data/vector_store \
+  --batch-size 1 --crop-batch-size 16
 ```
 
 **Query it:**
@@ -370,8 +401,14 @@ python -m retriever.search --query "A red tie and a white shirt in a formal sett
 **Run the assignment's 5 evaluation queries:**
 
 ```bash
-python -m eval.evaluate
+python -m eval.evaluate --verify --output data/metadata/evaluation_results.json
 ```
+
+This writes vanilla CLIP, global FashionCLIP, enhanced reranker, and
+OpenRouter-verified rankings. The shipped queries intentionally have no
+fabricated relevance IDs; full-query precision is reported only after pooled
+visual judgments. `eval/evaluate_annotations.py` provides separately labeled
+partial Fashionpedia diagnostics.
 
 **Run the (fast, no-model-download) unit tests:**
 
@@ -386,6 +423,15 @@ python -m pytest tests/ -v
 - **Detector error propagation:** a missed or mislabeled garment region is
   unfindable by that attribute at query time, regardless of retrieval
   quality downstream. Precision is capped by detection quality.
+- **CPU detector resolution:** the checked-in evaluation setting resizes
+  Grounding DINO to a 384px shortest edge (672px longest edge), versus the
+  checkpoint default of 800/1333. This materially reduces CPU indexing time
+  but can miss small garments such as ties; raise the two config values when
+  a GPU or a larger latency budget is available.
+- **Ground-truth coverage:** Fashionpedia labels garment categories and many
+  attributes, but not colors, scenes, actions, or overall style. The five
+  natural-language queries therefore require pooled visual judgments for
+  full-query accuracy; annotation-derived metrics are partial diagnostics.
 - **Query parser brittleness:** the heuristic fallback under-splits
   unusual phrasing (tested and documented in `tests/test_smoke.py`); the
   primary LLM path is more robust but adds an external dependency.
@@ -403,5 +449,4 @@ python -m pytest tests/ -v
 ## 9. Full write-up
 
 The complete assignment write-up — approaches considered, chosen approach
-rationale, and future work — is in `docs/submission.pdf` (produced
-separately from this repo; see the project's submission document).
+rationale, and future work — is in `docs/submission.pdf` .

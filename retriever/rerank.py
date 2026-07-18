@@ -3,7 +3,7 @@ Stage 2: rerank via sum-of-max late interaction.
 
 This is the module that actually solves the compositional-binding problem
 vanilla CLIP has. Instead of comparing one pooled query vector to one
-pooled image vector, each parsed garment/scene phrase is scored
+pooled image vector, each parsed garment/scene/global-style phrase is scored
 independently against the image's own region/scene vectors, and only the
 BEST match per phrase counts — then those per-phrase maximums are summed
 into one final score. This is the same aggregation rule ColBERT uses for
@@ -22,6 +22,7 @@ number.
 from dataclasses import dataclass, field
 
 import numpy as np
+import torch
 
 from indexer.embedder import FashionClipEmbedder
 from indexer.scene_classifier import SceneClassifier
@@ -39,6 +40,7 @@ class ScoredCandidate:
     phrase_matches: dict[str, float] = field(default_factory=dict)  # phrase -> best similarity, for debugging
 
 
+@torch.no_grad()
 def _embed_scene_phrase(scene_classifier: SceneClassifier, phrase: str) -> np.ndarray:
     """
     Scene phrases are scored in the vanilla-CLIP space, matching how scene
@@ -47,12 +49,7 @@ def _embed_scene_phrase(scene_classifier: SceneClassifier, phrase: str) -> np.nd
     different embedding spaces, which is meaningless despite both being
     cosine similarities.
     """
-    inputs = scene_classifier.processor(text=[phrase], return_tensors="pt", padding=True).to(
-        scene_classifier.device
-    )
-    features = scene_classifier.model.get_text_features(**inputs)
-    embedding = features.detach().cpu().numpy().squeeze(0)
-    return normalize(embedding)
+    return normalize(scene_classifier.encode_text(phrase))
 
 
 def score_candidates(
@@ -65,13 +62,26 @@ def score_candidates(
     image_ids = [c["image_id"] for c in candidates]
     regions_by_image = store.get_regions_for_images(image_ids)
     scene_by_image = store.get_scene_for_images(image_ids)
+    global_phrases = getattr(parsed_query, "global_phrases", [])
+    global_by_image = store.get_global_for_images(image_ids) if global_phrases else {}
 
-    garment_phrase_embeddings = {
-        phrase: fashion_embedder.encode_text(phrase) for phrase in parsed_query.garment_phrases
-    }
+    fashion_phrases = parsed_query.garment_phrases + global_phrases
+    fashion_embeddings = fashion_embedder.encode_texts_batch(fashion_phrases)
+    garment_count = len(parsed_query.garment_phrases)
+    garment_phrase_embeddings = dict(
+        zip(parsed_query.garment_phrases, fashion_embeddings[:garment_count])
+    )
+    global_phrase_embeddings = dict(
+        zip(global_phrases, fashion_embeddings[garment_count:])
+    )
     scene_phrase_embeddings = {
         phrase: _embed_scene_phrase(scene_classifier, phrase) for phrase in parsed_query.scene_phrases
     }
+    expected_phrase_count = (
+        len(garment_phrase_embeddings)
+        + len(scene_phrase_embeddings)
+        + len(global_phrase_embeddings)
+    )
 
     scored = []
     for candidate in candidates:
@@ -79,20 +89,33 @@ def score_candidates(
         metadata = candidate["metadata"]
         regions = regions_by_image.get(image_id, [])
         scene_embedding = scene_by_image.get(image_id)
+        global_embedding = global_by_image.get(image_id)
 
         total_score = 0.0
         phrase_matches: dict[str, float] = {}
 
         for phrase, phrase_embedding in garment_phrase_embeddings.items():
-            candidate_regions = [r for r in regions if label_matches_phrase(r["label"], phrase)] or regions
+            candidate_regions = [r for r in regions if label_matches_phrase(r["label"], phrase)]
             if not candidate_regions:
+                total_score -= 1.0
                 continue
             best = max(cosine(phrase_embedding, r["embedding"]) for r in candidate_regions)
             total_score += best
             phrase_matches[phrase] = best
 
+        # Overall outfit/style constraints are compared with the FashionCLIP
+        # full-image vector. They deliberately bypass detector-label gating.
+        for phrase, phrase_embedding in global_phrase_embeddings.items():
+            if global_embedding is None:
+                total_score -= 1.0
+                continue
+            sim = cosine(phrase_embedding, global_embedding)
+            total_score += sim
+            phrase_matches[phrase] = sim
+
         for phrase, phrase_embedding in scene_phrase_embeddings.items():
             if scene_embedding is None:
+                total_score -= 1.0
                 continue
             sim = cosine(phrase_embedding, scene_embedding)
             total_score += sim
@@ -101,8 +124,12 @@ def score_candidates(
         # Fallback: a query with no parsed phrases (or a candidate with no
         # region/scene matches at all) still gets ranked by Stage 1's
         # pooled-embedding distance rather than being dropped to zero.
-        if not phrase_matches:
+        if expected_phrase_count == 0:
             total_score = 1.0 - candidate["distance"]
+        else:
+            # A small Stage-1 tie-break keeps semantically plausible candidates
+            # ordered without overpowering phrase coverage and late interaction.
+            total_score += 0.05 * (1.0 - candidate["distance"])
 
         scored.append(ScoredCandidate(
             image_id=image_id,

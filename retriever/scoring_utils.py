@@ -8,6 +8,8 @@ mean every test of "does the math work" also pays the cost (and flakiness)
 of loading multi-hundred-MB models.
 """
 
+import re
+
 import numpy as np
 
 
@@ -29,4 +31,9 @@ def label_matches_phrase(region_label: str, phrase: str) -> bool:
     said "red tie" — the comparison is scoped before similarity is even
     computed, not just weighted afterward.
     """
-    return region_label.lower() in phrase.lower()
+    region_tokens = set(re.findall(r"[a-z]+", region_label.lower()))
+    phrase_tokens = set(re.findall(r"[a-z]+", phrase.lower()))
+    # Grounding DINO can emit compound text labels such as "pants jeans" or
+    # "raincoat jumpsuit". Token intersection preserves the intended garment
+    # binding without requiring the entire compound label to appear verbatim.
+    return bool((region_tokens - {"t"}) & phrase_tokens)

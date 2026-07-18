@@ -31,9 +31,21 @@ class Detection:
 class GarmentDetector:
     def __init__(self, device: str | None = None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.processor = AutoProcessor.from_pretrained(config.GROUNDING_DINO_MODEL)
+        self.processor = AutoProcessor.from_pretrained(
+            config.GROUNDING_DINO_MODEL,
+            revision=config.GROUNDING_DINO_REVISION,
+            cache_dir=config.MODEL_CACHE_DIR,
+        )
+        self.processor.image_processor.size = {
+            "shortest_edge": config.DETECTOR_SHORTEST_EDGE,
+            "longest_edge": config.DETECTOR_LONGEST_EDGE,
+        }
         self.model = (
-            AutoModelForZeroShotObjectDetection.from_pretrained(config.GROUNDING_DINO_MODEL)
+            AutoModelForZeroShotObjectDetection.from_pretrained(
+                config.GROUNDING_DINO_MODEL,
+                revision=config.GROUNDING_DINO_REVISION,
+                cache_dir=config.MODEL_CACHE_DIR,
+            )
             .to(self.device)
             .eval()
         )
@@ -42,20 +54,38 @@ class GarmentDetector:
 
     @torch.no_grad()
     def detect(self, image: Image.Image) -> list[Detection]:
-        inputs = self.processor(images=image, text=self._prompt, return_tensors="pt").to(self.device)
+        return self.detect_batch([image])[0]
+
+    @torch.no_grad()
+    def detect_batch(self, images: list[Image.Image]) -> list[list[Detection]]:
+        """Batch garment detection to amortize the Grounding DINO forward pass."""
+        if not images:
+            return []
+        inputs = self.processor(
+            images=images,
+            text=[self._prompt] * len(images),
+            return_tensors="pt",
+            padding=True,
+        ).to(self.device)
         outputs = self.model(**inputs)
 
-        results = self.processor.post_process_grounded_object_detection(
+        batch_results = self.processor.post_process_grounded_object_detection(
             outputs,
             inputs["input_ids"],
-            box_threshold=config.DETECTOR_BOX_THRESHOLD,
+            threshold=config.DETECTOR_BOX_THRESHOLD,
             text_threshold=config.DETECTOR_TEXT_THRESHOLD,
-            target_sizes=[image.size[::-1]],  # (height, width)
-        )[0]
+            target_sizes=[image.size[::-1] for image in images],
+        )
 
-        detections = [
-            Detection(label=label.strip(), score=float(score), box=tuple(box.tolist()))
-            for label, score, box in zip(results["labels"], results["scores"], results["boxes"])
-            if label.strip()  # occasionally returns an empty string match — drop it
-        ]
-        return detections
+        detections_by_image = []
+        for results in batch_results:
+            label_key = "text_labels" if "text_labels" in results else "labels"
+            detections = [
+                Detection(label=label.strip(), score=float(score), box=tuple(box.tolist()))
+                for label, score, box in zip(
+                    results[label_key], results["scores"], results["boxes"]
+                )
+                if label.strip()
+            ]
+            detections_by_image.append(detections)
+        return detections_by_image
